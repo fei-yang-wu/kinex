@@ -1,0 +1,478 @@
+<!DOCTYPE html>
+<!--
+AR cognition HUD for the reaim_1 cinema film. SIMULATION-ONLY OFFLINE RENDERING.
+
+Deterministic: everything on screen is a function of the frame index passed
+to setFrame(i); no CSS animation, timers or wall clock. hud_render.mjs drives
+it over the Chrome DevTools protocol and screenshots each frame.
+
+Data (hud_data.py): onboard beliefs, task-graph status and RH56DFTP normal
+forces / centres of pressure only. No shear, no friction ratio, no
+simulator object pose. The film camera K and T_world_cam only project the
+belief into the picture; the G1-only occluder depth hides ellipsoid
+fragments behind the robot.
+
+URL parameters: data, film, macro, occ, pip (absolute file paths).
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  :root {
+    --ink: #f4f6f8; --ink2: rgba(236, 241, 245, .64); --ink3: rgba(236, 241, 245, .40);
+    --hair: rgba(255, 255, 255, .20); --glass: rgba(20, 22, 26, .34);
+    --sky: #8cc8ff; --amber: #ffb648; --emerald: #3ddc97; --coral: #ff7b5c; --neutral: #d6dde4;
+    --label: "URW Gothic", "Ubuntu Sans", sans-serif; --num: "IBM Plex Mono", monospace;
+  }
+  html, body { margin: 0; width: 1920px; height: 1080px; overflow: hidden; background: #000; }
+  #bg { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px; }
+  #gl { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px; }
+  #svg { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px; }
+  .glass {
+    position: absolute; background: var(--glass); border: 1px solid var(--hair); border-radius: 18px;
+    backdrop-filter: blur(22px) saturate(150%); -webkit-backdrop-filter: blur(22px) saturate(150%);
+    box-shadow: 0 8px 30px rgba(0, 0, 0, .18); color: var(--ink); font-family: var(--label);
+  }
+  .cap { font-size: 12.5px; letter-spacing: .16em; text-transform: uppercase; color: var(--ink2); }
+  .num { font-family: var(--num); font-weight: 400; }
+  #header { left: 40px; top: 36px; width: 452px; height: 158px; }
+  #brand { position: absolute; left: 22px; top: 18px; font-size: 14px; letter-spacing: .2em; color: var(--ink); }
+  #clock { position: absolute; left: 22px; top: 44px; display: flex; align-items: baseline; gap: 10px; }
+  #clock .k { font-size: 12px; letter-spacing: .18em; color: var(--ink2); }
+  #clock .v { font-family: var(--num); font-size: 26px; color: var(--ink); width: 112px; }
+  #rate { position: absolute; right: 20px; top: 50px; padding: 4px 10px; border: 1px solid var(--hair); border-radius: 999px;
+          font-size: 11px; letter-spacing: .18em; color: var(--ink2); display: flex; align-items: center; gap: 7px; }
+  #rate i { width: 6px; height: 6px; border-radius: 3px; background: var(--emerald); display: inline-block; }
+  #stepper { position: absolute; left: 22px; top: 96px; width: 410px; height: 50px; }
+  #card { right: 40px; top: 36px; width: 480px; padding: 0; overflow: hidden; }
+  #card .bar { height: 38px; display: flex; align-items: center; justify-content: space-between; padding: 0 16px; }
+  #card .bar .t { font-size: 12px; letter-spacing: .16em; color: var(--ink); }
+  #card .bar .s { font-size: 11px; letter-spacing: .14em; color: var(--ink2); }
+  #card .media { position: relative; margin: 0 8px 8px 8px; border-radius: 11px; overflow: hidden; }
+  #card .media img { display: block; width: 100%; }
+  #card .media svg { position: absolute; left: 0; top: 0; width: 100%; height: 100%; }
+  #tactile { left: 40px; bottom: 40px; width: 452px; height: 356px; }
+  #tactile .title { position: absolute; left: 22px; top: 16px; }
+  #tactile .sub { position: absolute; right: 20px; top: 17px; font-size: 11px; letter-spacing: .14em; color: var(--ink3); }
+  #handsvg { position: absolute; left: 10px; top: 40px; width: 210px; height: 236px; }
+  #zones { position: absolute; left: 226px; top: 52px; width: 206px; }
+  .zrow { display: flex; align-items: center; height: 31px; gap: 8px; }
+  .zrow .n { width: 52px; font-size: 12px; letter-spacing: .1em; color: var(--ink2); text-transform: uppercase; }
+  .zrow .bar { flex: 1; height: 3px; border-radius: 2px; background: rgba(255, 255, 255, .12); position: relative; overflow: hidden; }
+  .zrow .bar b { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 2px; }
+  .zrow .v { width: 58px; text-align: right; font-family: var(--num); font-size: 13px; color: var(--ink); }
+  #evrow { position: absolute; left: 22px; right: 20px; bottom: 50px; height: 26px; display: flex; align-items: center; gap: 10px; }
+  .pill { display: inline-flex; align-items: center; gap: 8px; padding: 0 12px; height: 24px; border-radius: 999px;
+          border: 1px solid var(--hair); font-size: 11.5px; letter-spacing: .14em; white-space: nowrap; }
+  .pill i { width: 7px; height: 7px; border-radius: 4px; display: inline-block; }
+  #evdetail { font-family: var(--num); font-size: 11.5px; color: var(--ink2); white-space: nowrap; overflow: hidden; }
+  #sigma { position: absolute; left: 22px; right: 20px; bottom: 16px; height: 22px; display: flex; align-items: center; gap: 10px;
+           font-size: 11.5px; letter-spacing: .12em; color: var(--ink2); }
+  #sigma .num { color: var(--ink); font-size: 12.5px; letter-spacing: 0; }
+  #elabel { position: absolute; padding: 8px 14px 9px 14px; border-radius: 14px; min-width: 0; white-space: nowrap; }
+  #elabel .l1 { display: flex; align-items: center; gap: 9px; font-size: 12.5px; letter-spacing: .15em; }
+  #elabel .l1 i { width: 8px; height: 8px; border-radius: 4px; display: inline-block; }
+  #elabel .badge { font-family: var(--num); font-size: 11px; letter-spacing: 0; padding: 1px 7px; border: 1px solid var(--hair);
+                   border-radius: 999px; color: var(--ink2); }
+  #elabel .l2 { margin-top: 4px; font-family: var(--num); font-size: 11.5px; color: var(--ink2); }
+</style>
+</head>
+<body>
+<img id="bg" alt="">
+<canvas id="gl" width="1920" height="1080"></canvas>
+<svg id="svg" viewBox="0 0 1920 1080"></svg>
+
+<div id="header" class="glass">
+  <div id="brand">UNITREE G1 · INSPIRE RH56DFTP</div>
+  <div id="clock"><span class="k">SIM t</span><span class="v" id="simt">0.00 s</span></div>
+  <div id="rate"><i></i>50 Hz REALTIME</div>
+  <svg id="stepper" viewBox="0 0 410 50"></svg>
+</div>
+
+<div id="card" class="glass">
+  <div class="bar"><span class="t" id="cardt"></span><span class="s" id="cards"></span></div>
+  <div class="media"><img id="cardimg" alt=""><svg id="cardsvg"></svg></div>
+</div>
+
+<div id="tactile" class="glass">
+  <div class="title cap">Tactile · normal force</div>
+  <div class="sub">6 ZONES · N</div>
+  <svg id="handsvg" viewBox="0 0 210 236"></svg>
+  <div id="zones"></div>
+  <div id="evrow"><span class="pill" id="evpill"><i></i><span></span></span><span id="evdetail"></span></div>
+  <div id="sigma"></div>
+</div>
+
+<div id="elabel" class="glass"><div class="l1"><i></i><span class="txt"></span><span class="badge">3σ ×8</span></div><div class="l2"></div></div>
+
+<script>
+"use strict";
+const Q = new URLSearchParams(location.search);
+const TONE = { sky: [140, 200, 255], amber: [255, 182, 72], emerald: [61, 220, 151], neutral: [214, 221, 228] };
+const css = (t, a = 1) => `rgba(${TONE[t].join(",")},${a})`;
+const ZONES = ["thumb", "index", "middle", "ring", "pinky", "palm"];
+const FMAX = 16;  // N: full scale of the force ramp
+const W = 1920, H = 1080;
+const $ = (id) => document.getElementById(id);
+
+function loadScript(src) {
+  return new Promise((ok, bad) => { const s = document.createElement("script"); s.src = src; s.onload = ok; s.onerror = bad; document.head.appendChild(s); });
+}
+function loadImage(img, src) {
+  return new Promise((ok, bad) => {
+    if (img.dataset.src === src) return ok();
+    img.onload = () => { img.dataset.src = src; ok(); }; img.onerror = () => bad(new Error("image " + src)); img.src = src;
+  });
+}
+
+// ------------------------------------------------------------------ WebGL ellipsoid
+const gl = $("gl").getContext("webgl2", { premultipliedAlpha: true, alpha: true, antialias: true, preserveDrawingBuffer: true });
+const VS = `#version 300 es
+precision highp float;
+in vec3 u;           // unit sphere point
+in vec2 latlon;
+uniform mat3 A;      // world axes: eigvec * sqrt(eig) * scale
+uniform vec3 c;      // world centre
+uniform mat3 Rcw;    // world -> camera (OpenCV)
+uniform vec3 tcw;
+uniform mat4 P;
+uniform mat3 Ninv;   // inverse-transpose of A, for normals
+out float zc; out vec3 nc; out vec3 pc; out vec2 ll;
+void main() {
+  vec3 pw = c + A * u;
+  pc = Rcw * pw + tcw;
+  nc = normalize(Rcw * (Ninv * u));
+  zc = pc.z; ll = latlon;
+  gl_Position = P * vec4(pc, 1.0);
+}`;
+const FS = `#version 300 es
+precision highp float;
+in float zc; in vec3 nc; in vec3 pc; in vec2 ll;
+uniform sampler2D occ;
+uniform vec3 tone;
+uniform float alpha, glow;
+uniform int hasOcc;
+out vec4 o;
+void main() {
+  if (hasOcc == 1) {
+    ivec2 q = ivec2(int(gl_FragCoord.x), ${H} - 1 - int(gl_FragCoord.y));
+    vec4 d = texelFetch(occ, q, 0);
+    float mm = floor(d.r * 255.0 + .5) * 256.0 + floor(d.g * 255.0 + .5);
+    if (mm > 0.0 && mm * .001 < zc - .002) discard;   // G1 hand / fingers / body in front
+  }
+  vec3 v = normalize(-pc);
+  float ndv = abs(dot(normalize(nc), v));
+  float rim = pow(1.0 - ndv, 2.4);
+  vec2 g = ll * vec2(8.0, 16.0);
+  vec2 f = abs(fract(g - .5) - .5) / fwidth(g);
+  float line = 1.0 - min(min(f.x, f.y), 1.0);
+  float a = (.07 + .62 * rim + .26 * line) * alpha * (1.0 + glow);
+  vec3 col = mix(tone, vec3(1.0), .18 * rim + .25 * line);
+  o = vec4(col * a, a);
+}`;
+function shader(type, src) {
+  const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+const prog = gl.createProgram();
+gl.attachShader(prog, shader(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, FS));
+gl.linkProgram(prog);
+if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+const U = {}; for (const n of ["A", "c", "Rcw", "tcw", "P", "Ninv", "occ", "tone", "alpha", "glow", "hasOcc"]) U[n] = gl.getUniformLocation(prog, n);
+const NLAT = 48, NLON = 96;
+const sphere = (() => {
+  const pos = [], ll = [], idx = [];
+  for (let i = 0; i <= NLAT; i++) for (let j = 0; j <= NLON; j++) {
+    const th = Math.PI * i / NLAT, ph = 2 * Math.PI * j / NLON;
+    pos.push(Math.sin(th) * Math.cos(ph), Math.sin(th) * Math.sin(ph), Math.cos(th)); ll.push(i / NLAT, j / NLON);
+  }
+  for (let i = 0; i < NLAT; i++) for (let j = 0; j < NLON; j++) {
+    const a = i * (NLON + 1) + j, b = a + NLON + 1; idx.push(a, b, a + 1, a + 1, b, b + 1);
+  }
+  const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
+  const buf = (data, loc, size) => {
+    const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
+  };
+  buf(pos, gl.getAttribLocation(prog, "u"), 3); buf(ll, gl.getAttribLocation(prog, "latlon"), 2);
+  const e = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, e); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(idx), gl.STATIC_DRAW);
+  return { vao, count: idx.length };
+})();
+const occTex = gl.createTexture();
+gl.bindTexture(gl.TEXTURE_2D, occTex);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+const occImg = new Image();
+
+// Symmetric 3x3 eigen-decomposition (cyclic Jacobi). Returns {vals, vecs (columns)}.
+function eig3(S) {
+  const a = S.map(r => r.slice()), v = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+  for (let sweep = 0; sweep < 30; sweep++) {
+    for (const [p, q] of [[0, 1], [0, 2], [1, 2]]) {
+      if (Math.abs(a[p][q]) < 1e-30) continue;
+      const th = .5 * Math.atan2(2 * a[p][q], a[q][q] - a[p][p]), c = Math.cos(th), s = Math.sin(th);
+      for (let k = 0; k < 3; k++) { const x = a[k][p], y = a[k][q]; a[k][p] = c * x - s * y; a[k][q] = s * x + c * y; }
+      for (let k = 0; k < 3; k++) { const x = a[p][k], y = a[q][k]; a[p][k] = c * x - s * y; a[q][k] = s * x + c * y; }
+      for (let k = 0; k < 3; k++) { const x = v[k][p], y = v[k][q]; v[k][p] = c * x - s * y; v[k][q] = s * x + c * y; }
+    }
+  }
+  return { vals: [a[0][0], a[1][1], a[2][2]], vecs: v };
+}
+const colMajor3 = (M) => new Float32Array([M[0][0], M[1][0], M[2][0], M[0][1], M[1][1], M[2][1], M[0][2], M[1][2], M[2][2]]);
+function camera(f) {
+  const T = f.T, R = [[T[0][0], T[0][1], T[0][2]], [T[1][0], T[1][1], T[1][2]], [T[2][0], T[2][1], T[2][2]]];
+  const Rcw = [[R[0][0], R[1][0], R[2][0]], [R[0][1], R[1][1], R[2][1]], [R[0][2], R[1][2], R[2][2]]];
+  const t = [T[0][3], T[1][3], T[2][3]];
+  const tcw = [0, 1, 2].map(i => -(Rcw[i][0] * t[0] + Rcw[i][1] * t[1] + Rcw[i][2] * t[2]));
+  const [fx, fy, cx, cy] = [f.K[0][0], f.K[1][1], f.K[0][2], f.K[1][2]], n = .05, far = 60;
+  // Column-major projection: clip = P * (x, y, z, 1) with OpenCV camera axes (y down, z forward).
+  const P = new Float32Array([2 * fx / W, 0, 0, 0, 0, -2 * fy / H, 0, 0, 2 * cx / W - 1, 1 - 2 * cy / H, (far + n) / (far - n), 1, 0, 0, -2 * far * n / (far - n), 0]);
+  const project = (p) => {
+    const q = [0, 1, 2].map(i => Rcw[i][0] * p[0] + Rcw[i][1] * p[1] + Rcw[i][2] * p[2] + tcw[i]);
+    return q[2] > .05 ? [fx * q[0] / q[2] + cx, fy * q[1] / q[2] + cy, q[2]] : null;
+  };
+  return { Rcw, tcw, P, project };
+}
+function drawEllipsoids(f, cam, scale) {
+  gl.viewport(0, 0, W, H); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.useProgram(prog); gl.bindVertexArray(sphere.vao);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA); gl.disable(gl.DEPTH_TEST); gl.enable(gl.CULL_FACE);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, occTex); gl.uniform1i(U.occ, 0);
+  gl.uniform1i(U.hasOcc, occImg.dataset.ok === "1" ? 1 : 0);
+  gl.uniformMatrix3fv(U.Rcw, false, colMajor3(cam.Rcw)); gl.uniform3fv(U.tcw, cam.tcw); gl.uniformMatrix4fv(U.P, false, cam.P);
+  for (const e of f.ellipsoids) {
+    if (e.alpha < .004) continue;
+    const { vals, vecs } = eig3(e.cov);
+    const shells = [[1, e.alpha, .25 * e.pulse]];
+    if (e.pulse > .02) shells.push([1 + .55 * (1 - e.pulse), .55 * e.pulse * e.alpha, 0]);  // expanding ping
+    for (const [k, a, glow] of shells) {
+      const s = vals.map(l => Math.sqrt(Math.max(l, 0)) * scale * k);
+      const A = [0, 1, 2].map(i => [vecs[i][0] * s[0], vecs[i][1] * s[1], vecs[i][2] * s[2]]);
+      const Ninv = [0, 1, 2].map(i => [vecs[i][0] / s[0], vecs[i][1] / s[1], vecs[i][2] / s[2]]);
+      gl.uniformMatrix3fv(U.A, false, colMajor3(A)); gl.uniformMatrix3fv(U.Ninv, false, colMajor3(Ninv));
+      gl.uniform3fv(U.c, e.xyz); gl.uniform3fv(U.tone, TONE[e.tone].map(x => x / 255));
+      gl.uniform1f(U.alpha, a); gl.uniform1f(U.glow, glow);
+      for (const face of [gl.FRONT, gl.BACK]) {  // far side first, then near side
+        gl.cullFace(face); gl.drawElements(gl.TRIANGLES, sphere.count, gl.UNSIGNED_SHORT, 0);
+      }
+    }
+  }
+  gl.finish();
+}
+
+// ------------------------------------------------------------------ 2D layers
+const NS = "http://www.w3.org/2000/svg";
+const el = (tag, attrs, parent) => { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); if (parent) parent.appendChild(e); return e; };
+
+function drawStepper(f) {
+  const s = $("stepper"); s.innerHTML = "";
+  const x0 = 12, dx = 128;
+  f.graph.forEach((n, i) => {
+    const x = x0 + i * dx, y = 12;
+    if (i < f.graph.length - 1) {
+      const done = n.status === "done";
+      el("line", { x1: x + 11, y1: y, x2: x + dx - 11, y2: y, stroke: done ? css("emerald", .65) : "rgba(255,255,255,.22)", "stroke-width": 1 }, s);
+    }
+    if (n.status === "done") {
+      el("circle", { cx: x, cy: y, r: 7.5, fill: css("emerald", .95) }, s);
+      el("path", { d: `M${x - 3.4} ${y + .2} l2.4 2.4 l4.6 -4.8`, stroke: "#0c1a14", "stroke-width": 1.6, fill: "none", "stroke-linecap": "round", "stroke-linejoin": "round" }, s);
+    } else if (n.status === "running") {
+      const ph = (f.t * .9) % 1;  // deterministic: from sim time
+      el("circle", { cx: x, cy: y, r: 7.5, fill: "none", stroke: css("sky", .35), "stroke-width": 1 }, s);
+      const a0 = ph * 2 * Math.PI, a1 = a0 + 1.9, r = 7.5;
+      el("path", { d: `M${x + r * Math.cos(a0)} ${y + r * Math.sin(a0)} A${r} ${r} 0 0 1 ${x + r * Math.cos(a1)} ${y + r * Math.sin(a1)}`, stroke: css("sky", 1), "stroke-width": 1.6, fill: "none", "stroke-linecap": "round" }, s);
+      el("circle", { cx: x, cy: y, r: 3, fill: css("sky", 1) }, s);
+    } else {
+      el("circle", { cx: x, cy: y, r: 7, fill: "none", stroke: "rgba(255,255,255,.38)", "stroke-width": 1 }, s);
+    }
+    const last = i === f.graph.length - 1;
+    const t = el("text", { x: last ? x + 9 : x, y: y + 31, "text-anchor": i === 0 ? "start" : last ? "end" : "middle", "font-family": "URW Gothic", "font-size": 12, "letter-spacing": "1.6", fill: n.status === "pending" ? "rgba(236,241,245,.45)" : "#f4f6f8" }, s);
+    if (i === 0) t.setAttribute("x", x - 8);
+    t.textContent = n.label.toUpperCase();
+  });
+}
+
+// Inspire RH56DFTP right hand, palm view. Zone glyphs; CoP dots in the wrist frame.
+const HAND = {  // right hand seen from the palm side: pinky on the left, index and thumb on the right
+  palm: { x: 30, y: 118, w: 118, h: 96, r: 24 },
+  fingers: { pinky: { cx: 45, len: 78 }, ring: { cx: 74, len: 94 }, middle: { cx: 103, len: 100 }, index: { cx: 132, len: 92 } },
+  thumb: { x0: 142, y0: 168, ang: 38, len: 70 }
+};
+function forceColor(n, active) {
+  if (!active || n <= 0) return null;
+  const k = Math.min(n / FMAX, 1);
+  const a = [255, 214, 140], b = [255, 123, 92];  // warm ramp: light amber -> coral
+  const c = a.map((v, i) => Math.round(v + (b[i] - v) * k));
+  return `rgba(${c.join(",")},${.35 + .6 * k})`;
+}
+function drawHand(f) {
+  const s = $("handsvg"); s.innerHTML = "";
+  const z = f.tactile ? f.tactile.zones : null;
+  const fill = (name) => (z && forceColor(z[name].n, z[name].active)) || "rgba(255,255,255,.04)";
+  const stroke = (name) => (z && z[name].active) ? "rgba(255,255,255,.75)" : "rgba(255,255,255,.28)";
+  const P = HAND.palm;
+  el("rect", { x: P.x, y: P.y, width: P.w, height: P.h, rx: P.r, fill: fill("palm"), stroke: stroke("palm"), "stroke-width": 1 }, s);
+  for (const [name, g] of Object.entries(HAND.fingers)) {
+    el("rect", { x: g.cx - 11, y: P.y + 6 - g.len, width: 22, height: g.len, rx: 11, fill: fill(name), stroke: stroke(name), "stroke-width": 1 }, s);
+    el("line", { x1: g.cx - 7, y1: P.y + 6 - g.len * .52, x2: g.cx + 7, y2: P.y + 6 - g.len * .52, stroke: "rgba(255,255,255,.16)", "stroke-width": 1 }, s);
+  }
+  const T = HAND.thumb;
+  const gth = el("g", { transform: `translate(${T.x0} ${T.y0}) rotate(${T.ang})` }, s);
+  el("rect", { x: -11, y: -T.len, width: 22, height: T.len, rx: 11, fill: fill("thumb"), stroke: stroke("thumb"), "stroke-width": 1 }, gth);
+  el("text", { x: 96, y: 232, "text-anchor": "middle", "font-family": "URW Gothic", "font-size": 10, "letter-spacing": "1.6", fill: "rgba(236,241,245,.4)" }, s).textContent = "RIGHT HAND · PALM VIEW";
+  if (!z) return;
+  // Centre of pressure (wrist frame): z across the fingers, x along them.
+  const mapXZ = (c) => [103 + (c[2] - .008) * 1450, P.y + 6 - (c[0] - .145) * 1300];
+  for (const name of ["index", "middle", "ring", "pinky", "palm"]) {
+    const q = z[name]; if (!q.active || !q.cop) continue;
+    let [x, y] = mapXZ(q.cop);
+    if (name !== "palm") { const g = HAND.fingers[name]; x = Math.max(g.cx - 7, Math.min(g.cx + 7, x)); y = Math.max(P.y + 6 - g.len + 9, Math.min(P.y - 2, y)); }
+    const r = 2.6 + 3.2 * Math.min(q.n / FMAX, 1);
+    el("circle", { cx: x, cy: y, r: r + 3, fill: "none", stroke: "rgba(255,255,255,.55)", "stroke-width": 1 }, s);
+    el("circle", { cx: x, cy: y, r: r, fill: "#fff" }, s);
+  }
+  if (z.thumb.active && z.thumb.cop) {
+    const along = Math.max(10, Math.min(T.len - 10, (z.thumb.cop[0] - .10) * 1100));
+    const r = 2.6 + 3.2 * Math.min(z.thumb.n / FMAX, 1);
+    const g2 = el("g", { transform: `translate(${T.x0} ${T.y0}) rotate(${T.ang})` }, s);
+    el("circle", { cx: 0, cy: -along, r: r + 3, fill: "none", stroke: "rgba(255,255,255,.55)", "stroke-width": 1 }, g2);
+    el("circle", { cx: 0, cy: -along, r: r, fill: "#fff" }, g2);
+  }
+}
+function drawZones(f) {
+  const box = $("zones"); box.innerHTML = "";
+  for (const name of ZONES) {
+    const q = f.tactile ? f.tactile.zones[name] : { n: 0, active: false };
+    const row = document.createElement("div"); row.className = "zrow";
+    const c = forceColor(q.n, q.active) || "rgba(255,255,255,.25)";
+    row.innerHTML = `<span class="n" style="color:${q.active ? "#f4f6f8" : "rgba(236,241,245,.5)"}">${name}</span>` +
+      `<span class="bar"><b style="width:${Math.min(q.n / FMAX, 1) * 100}%;background:${c}"></b></span>` +
+      `<span class="v" style="color:${q.active ? "#f4f6f8" : "rgba(236,241,245,.45)"}">${q.n.toFixed(1)}</span>`;
+    box.appendChild(row);
+  }
+}
+function drawEvent(f, S) {
+  const p = $("evpill"), d = $("evdetail");
+  let ev = f.event;
+  if (!ev) {
+    const confirmed = f.tactile && f.tactile.opposed;
+    ev = confirmed ? { text: "OPPOSED CONTACT", tone: "emerald", detail: "" }
+       : f.tactile && Object.values(f.tactile.zones).some(q => q.active) ? { text: "CONTACT", tone: "sky", detail: "" }
+       : { text: "NO CONTACT", tone: "neutral", detail: "" };
+  }
+  p.querySelector("i").style.background = css(ev.tone);
+  p.querySelector("span").textContent = ev.text;
+  p.style.borderColor = css(ev.tone, .55); p.style.color = ev.tone === "neutral" ? "rgba(236,241,245,.7)" : css(ev.tone);
+  p.style.background = css(ev.tone, .10);
+  d.textContent = ev.detail || "";
+  // Σ readout: trace of the pick belief covariance; vision -> tactile once observe_contact has fused.
+  const sig = $("sigma"), r = S.sigma_readout;
+  if (f.t + .02 >= r.t) {
+    sig.innerHTML = `<span>Σ VIS→TAC</span><span class="num">${(r.trace_vision * 1e6).toFixed(1)} → ${(r.trace_tactile * 1e6).toFixed(1)} mm²</span>` +
+      `<span style="color:${css("emerald")}" class="num">−${(r.reduction * 100).toFixed(1)}%</span><span style="color:rgba(236,241,245,.42)">tr Σ · cop_midpoint</span>`;
+  } else {
+    const e = f.ellipsoids.find(x => x.alpha > .5);
+    sig.innerHTML = e ? `<span>Σ VIS</span><span class="num">${((e.cov[0][0] + e.cov[1][1] + e.cov[2][2]) * 1e6).toFixed(1)} mm²</span><span style="color:rgba(236,241,245,.42)">tr Σ · dex.pick · awaiting contact</span>`
+                      : `<span>Σ VIS</span><span class="num">—</span><span style="color:rgba(236,241,245,.42)">awaiting RGB-D</span>`;
+  }
+}
+function drawLabel(f, cam, S) {
+  const L = $("elabel"), svg = $("svg"); svg.innerHTML = "";
+  const main = f.ellipsoids.filter(e => e.alpha > .02).sort((a, b) => b.alpha - a.alpha)[0];
+  if (!main) { L.style.opacity = 0; return; }
+  const p = cam.project(main.xyz);
+  if (!p) { L.style.opacity = 0; return; }
+  const sMax = Math.sqrt(Math.max(...eig3(main.cov).vals)) * S.sigma_scale;
+  const rpx = f.K[0][0] * sMax / p[2];
+  const a = Math.min(1, main.alpha * 1.2);
+  const tone = f.status.tone in TONE ? f.status.tone : main.tone;
+  L.style.opacity = a;
+  L.querySelector(".l1 i").style.background = css(tone);
+  L.querySelector(".txt").textContent = f.status.label;
+  L.querySelector(".txt").style.color = css(tone);
+  const sig = Math.sqrt((main.cov[0][0] + main.cov[1][1] + main.cov[2][2]) / 3) * 1000;
+  const key = main.key === "target" ? "target.place" : "dex.pick";
+  L.querySelector(".l2").textContent = `${key} · σ ${sig.toFixed(1)} mm · (${main.xyz.map(v => v.toFixed(3)).join(", ")}) m`;
+  // Place the label diagonally off the ellipsoid rim, clear of the glass panels and the frame edge.
+  L.style.left = "0px"; L.style.top = "0px";
+  const lw = L.offsetWidth, lh = L.offsetHeight;
+  const blocks = [[28, 24, 504, 206], [28, 672, 504, 1052]];
+  if (f.card && CARD_ALPHA[f.frame] > 0) { const c = $("card"); blocks.push([1388, 24, 1892, 36 + c.offsetHeight + 12]); }
+  const hit = (r) => blocks.some(b => r[0] < b[2] && r[2] > b[0] && r[1] < b[3] && r[3] > b[1]) || r[0] < 20 || r[1] < 20 || r[2] > W - 20 || r[3] > H - 20;
+  const d = rpx * .72, gap = 64;
+  const cands = [[1, -1], [-1, -1], [1, 1], [-1, 1]].map(([sx, sy]) => {
+    const ax = p[0] + sx * d, ay = p[1] + sy * d;
+    const x = sx > 0 ? ax + gap : ax - gap - lw, y = sy < 0 ? ay - gap - lh : ay + gap;
+    return { ax, ay, x, y, r: [x, y, x + lw, y + lh], lx: sx > 0 ? x : x + lw, ly: sy < 0 ? y + lh : y };
+  });
+  const c = cands.find(k => !hit(k.r)) || cands[0];
+  L.style.left = c.x + "px"; L.style.top = c.y + "px";
+  el("line", { x1: c.ax, y1: c.ay, x2: c.lx, y2: c.ly, stroke: css(tone, .8 * a), "stroke-width": 1 }, svg);
+  el("circle", { cx: c.ax, cy: c.ay, r: 2.2, fill: css(tone, a) }, svg);
+  el("line", { x1: p[0] - 6, y1: p[1], x2: p[0] + 6, y2: p[1], stroke: `rgba(255,255,255,${.7 * a})`, "stroke-width": 1 }, svg);
+  el("line", { x1: p[0], y1: p[1] - 6, x2: p[0], y2: p[1] + 6, stroke: `rgba(255,255,255,${.7 * a})`, "stroke-width": 1 }, svg);
+}
+
+// Card visibility: fade over 5 frames at the ends of each run of one card kind.
+let CARD_ALPHA = [];
+function cardRuns(frames) {
+  const kind = frames.map(f => f.card ? f.card.kind : null), out = new Array(frames.length).fill(0);
+  for (let i = 0; i < frames.length; i++) {
+    if (!kind[i]) continue;
+    let a = i, b = i; while (a > 0 && kind[a - 1] === kind[i]) a--; while (b < frames.length - 1 && kind[b + 1] === kind[i]) b++;
+    out[i] = Math.min(1, (i - a + 1) / 5, (b - i + 1) / 5);
+  }
+  return out;
+}
+async function drawCard(f, i) {
+  const C = $("card"), img = $("cardimg"), svg = $("cardsvg");
+  if (!f.card) { C.style.opacity = 0; return; }
+  C.style.opacity = CARD_ALPHA[i];
+  svg.innerHTML = "";
+  if (f.card.kind === "pip") {
+    $("cardt").textContent = "ONBOARD · CAMERA_HEAD RGB"; $("cards").textContent = `t ${f.card.pip_t.toFixed(2)} s · 5 Hz`;
+    await loadImage(img, Q.get("pip") + "/" + f.card.file);
+    svg.setAttribute("viewBox", "0 0 640 400");
+    const col = { dex_object: "coral", target_pad: "sky" };
+    for (const [k, b] of Object.entries(f.card.boxes || {})) {
+      const c = k === "dex_object" ? "rgba(255,123,92,.95)" : css("sky", .95);
+      el("rect", { x: b[0], y: b[1], width: b[2], height: b[3], fill: "none", stroke: c, "stroke-width": 1.5, rx: 3 }, svg);
+      el("text", { x: b[0] + 2, y: Math.max(12, b[1] - 6), "font-family": "URW Gothic", "font-size": 13, "letter-spacing": "1.4", fill: c }, svg).textContent = k.toUpperCase();
+    }
+  } else {
+    $("cardt").textContent = "MACRO · RIGHT HAND"; $("cards").textContent = "100 mm · grasp point";
+    await loadImage(img, Q.get("macro") + "/" + f.card.file);
+    svg.setAttribute("viewBox", "0 0 640 360");
+  }
+}
+
+window.setFrame = async function (i) {
+  const S = HUD.static, f = HUD.frames[i];
+  await loadImage($("bg"), Q.get("film") + "/" + String(f.frame).padStart(5, "0") + ".png");
+  try {
+    await loadImage(occImg, Q.get("occ") + "/" + String(f.frame).padStart(5, "0") + ".png");
+    gl.bindTexture(gl.TEXTURE_2D, occTex);
+    gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE); gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, occImg);
+    occImg.dataset.ok = "1";
+  } catch (e) { occImg.dataset.ok = "0"; }
+  const cam = camera(f);
+  $("simt").textContent = f.t.toFixed(2) + " s";
+  drawStepper(f);
+  drawEllipsoids(f, cam, S.sigma_scale);
+  await drawCard(f, i);  // before the label: the label avoids the card
+  drawLabel(f, cam, S);
+  drawHand(f); drawZones(f); drawEvent(f, S);
+  await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+  return { frame: f.frame, t: f.t, occ: occImg.dataset.ok };
+};
+window.ready = (async () => {
+  await loadScript(Q.get("data"));
+  CARD_ALPHA = cardRuns(HUD.frames);
+  await document.fonts.ready;
+  return HUD.frames.length;
+})();
+</script>
+</body>
+</html>
