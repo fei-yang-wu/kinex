@@ -30,6 +30,10 @@
   "scripts": {
     "version:sync": "node script/version.mjs --sync",
     "version:check": "node script/version.mjs --check",
+    "verify:halo": "node script/verify_hsah_halo.mjs",
+    "demo:halo": "node script/run_halo_realtime_showcase.mjs",
+    "demo:locomanip": "node script/run_halo_locomanip_showcase.mjs",
+    "demo:dex": "node script/run_halo_dex_showcase.mjs",
     "build:core": "node packages/core/script/build.mjs",
     "build": "node script/build.mjs",
     "typecheck": "npm run build:setup && tsc --noEmit -p tsconfig.json",
@@ -40,7 +44,8 @@
     "pack": "node script/release.mjs",
     "build:setup": "npm run build:core && node packages/setup/script/build.mjs",
     "test:setup": "npm run build:setup && node --test packages/setup/test/*.test.mjs",
-    "check": "npm run build && node --test test/*.test.mjs packages/core/test/*.test.mjs packages/setup/test/*.test.mjs && node script/release.mjs --check"
+    "check": "npm run build && node --test test/*.test.mjs packages/core/test/*.test.mjs packages/setup/test/*.test.mjs && node script/release.mjs --check",
+    "test:devices": "node --test experimental/tests/devices.test.mjs"
   },
   "dependencies": {
     "@earendil-works/pi-ai": "1.10.0",
