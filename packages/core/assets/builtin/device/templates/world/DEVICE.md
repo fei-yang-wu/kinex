@@ -10,9 +10,9 @@ Every workspace requires exactly one world device per ROS domain. It keeps time 
 every device node, tf2 lookup and recording, and it is where programs wait. Keep
 task instructions and benchmark judging out of its operations.
 
-Every world, the real one or a simulator's, declares the same three operations with
-the names, types and descriptions below: they are what a program's `world` object
-calls and what the model reads in the profile. Worlds differ only in whether time
+Every world declares the three services below for `kinex.world`. The model's device
+list omits these services, so put any special behavior a program needs to know
+in the world device's description. Worlds differ only in whether time
 passes by itself. In the real world and in a simulator running in real time it does,
 and a wait only answers once its time is over. A stepped simulator advances only
 during a wait and rests otherwise. The profile says neither.
@@ -48,8 +48,9 @@ A physical workspace copies the sibling `node.py`: it publishes system time on
   and one where time passes by itself waits until its `stop`. A world admits one wait
   at a time and rejects a second with `success` false.
 - `stop`: service `std_srvs/srv/Trigger` that cancels the pending wait. Kinex calls
-  it when what a program waits for changes, and when a program fails during a wait or
-  abandons one.
+  it when the wait reaches its wall-time limit, changes or is abandoned. The
+  interrupted wait replies with `success=false` and `message="cancelled"`. Reserve
+  this message for cancellation so a concurrent refusal reaches the program.
 
 A world may end a wait early with `success` false, for example when a device refuses
 a command: `time_s` says how far it ran, and a stepped world never advances the rest.

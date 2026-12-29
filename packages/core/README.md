@@ -34,7 +34,9 @@ conventions, errors and effects. Both descriptions are required strings and may
 be empty. `load`, `unload` and `status` are reserved host lifecycle actions. A
 `stop` operation must be a `std_srvs/srv/Trigger` service; commanded actuators and
 world waits require one. The `core.devices` context section lists every device
-with its operations' descriptions and ROS interfaces; a program reads the same:
+with operation descriptions and typed ROS interfaces. It omits the world's standard
+clock services, which remain available through `device(name).describe()`.
+For Json services and actions, the description defines the fields Python sees.
 
 ```python
 from kinex import device, finish
@@ -95,7 +97,8 @@ asyncio.run(main())
 
 - `tools.list()` returns input JSON schemas plus discovery problems; defaulted
   arguments remain optional for host validation. `tools.call()`
-  rescans, validates arguments, checks permissions and returns normalized results.
+  finds the tool, scanning custom ones only for a name that is not builtin, validates
+  arguments, checks permissions and returns normalized results; `tools.find()` only finds it.
 - `skills.list()/load()` and `context()` provide discovered skills and robotics
   context (shared instructions, guide roots, skills, recording and Python
   environment) for the host's prompt, plus `lib`, the function library's top-level modules. Python
@@ -210,7 +213,7 @@ standalone shows the highlighted source or the file beneath it.
 `args` defaults to `{}` and is read with `kinex.args()`; `argv` defaults to `[]`
 and populates `sys.argv[1:]`. Execution lazily prepares and reuses Kinex's managed
 Python; exec has no interpreter option. `timeout_s` defaults to 120 wall-clock
-seconds. Each invocation uses a fresh process; stdin receives EOF. Owned
+seconds. Programs share a Python runtime that stays up between them; stdin receives EOF. Owned
 subprocesses are terminated when the invocation ends, including on success.
 
 `kinex.finish(result=None, file=None)` ends the program and is the only way it
@@ -253,7 +256,10 @@ when successful completion must stop motion.
 Python startup uses a separate host RPC channel; ordinary script stdout/stderr
 remain diagnostics. Importing the library outside exec is inert.
 `device(name).describe()` and an operation's `describe()` give descriptions and ROS
-interfaces; operation payloads follow those interfaces.
+interfaces for typed operations. For a Json service or action, use the fields in its description.
+`await goal` returns the device result on success. If a device aborts or cancels a goal,
+it raises `RPCError` and the program can still inspect `goal.status` and `goal.result`.
+See [action outcomes](../../docs/communication.md#devices-in-a-program).
 
 ### Programs and the function library
 

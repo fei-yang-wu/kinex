@@ -1,16 +1,18 @@
 """A device as a program holds it: its profile, and its topics, services and actions by the names it declares."""
-from kinex.communication import scope
+from kinex.communication import JSON, JSON_ACTION, scope
 
 
 def described(spec):
-    """An operation's description and declaration with its ROS interface (kinex.common.interfaces), or, where
-    Kinex Python lacks the interface, error saying so."""
+    """An operation and its typed fields. For JSON the description defines the fields Python sees."""
+    operation = {key: spec[key] for key in ("description", "transport", "direction", "type")}
+    if spec["type"] in (JSON, JSON_ACTION):
+        return operation
     from kinex.common.interfaces import interface
     try:
         found = interface(spec["type"])
     except (ImportError, AttributeError, ValueError) as error:
         found = {"error": f"Kinex Python lacks interface {spec['type']}: {error}"}
-    return {key: spec[key] for key in ("description", "transport", "direction", "type")} | found
+    return operation | found
 
 
 class Topic:
@@ -29,13 +31,10 @@ class Topic:
 
     def next(self, *, timeout_s=None):
         """The next message; timeout_s defaults to the operation's. A topic that retains its last message gives
-        that one when none is unread, so a paused world can be read. Reading never advances world time."""
-        stream = self._stream()
-        if self.spec.get("qos", {}).get("durability") == "transient_local" and not stream.buffer and stream.latest is not None:
-            kept = stream.latest
-            stream.close()  # a new subscription is sent the retained message
-            self._stream().latest = kept
-        return self._stream().next(timeout_s=self.spec.get("timeout_s", 10) if timeout_s is None else timeout_s)
+        that one when none is unread, so a paused world can be read. Tasks that wait at once get the same message.
+        Reading never advances world time."""
+        return self._stream().next(timeout_s=self.spec.get("timeout_s", 10) if timeout_s is None else timeout_s,
+                                   retained=self.spec.get("qos", {}).get("durability") == "transient_local")
 
     @property
     def latest(self):
@@ -56,7 +55,7 @@ class Topic:
         return self.scope.publish(self.reference, message)
 
     def describe(self):
-        """Its description and declaration with its ROS interface."""
+        """Its description and declaration, with its ROS interface for typed operations."""
         return described(self.spec)
 
 
@@ -71,7 +70,7 @@ class Service:
         return self.scope.request(self.reference, *args, **fields)
 
     def describe(self):
-        """Its description and declaration with its ROS interface."""
+        """Its description and declaration, with its ROS interface for typed operations."""
         return described(self.spec)
 
 

@@ -8,6 +8,7 @@ and the world is the sole source of workflow timing.
 """
 import asyncio
 from collections import deque
+from concurrent.futures import Future
 import contextlib
 import contextvars
 import importlib
@@ -15,6 +16,7 @@ import json
 from numbers import Real
 import threading
 import uuid
+import weakref
 from kinex.common.geometry import vector
 from kinex.common.plain import TIMES, ros_type
 from kinex.errors import RPCError, OperationError
@@ -26,8 +28,11 @@ JSON_ACTION = "custom_interfaces/action/Json"
 WAIT = "custom_interfaces/srv/Wait"
 NOW = "custom_interfaces/srv/Now"
 CLOCK = "rosgraph_msgs/msg/Clock"
-# How a goal finished, by its action_msgs/msg/GoalStatus.
-STATUS = {4: "succeeded", 5: "canceled", 6: "aborted"}
+
+
+def operation_device(reference):
+    """A device name may contain dots. Its operation name cannot."""
+    return reference.rsplit(".", 1)[0]
 
 
 def duration(seconds):
@@ -117,8 +122,9 @@ class Subscription:
     def __init__(self, scope, spec, depth):
         from rosidl_runtime_py.utilities import get_message
         self.scope, self.spec = scope, spec
-        self.buffer = deque(maxlen=qos(spec, depth).depth)
-        self.event = asyncio.Event()
+        profile = qos(spec, depth)
+        self.buffer = deque(maxlen=profile.depth)
+        self.waiters = set()  # futures of the next message, one for each task waiting for it
         self.latest = None
         self.closed = False
         self.dropped = 0
@@ -127,8 +133,9 @@ class Subscription:
         self.inbox = deque(maxlen=self.buffer.maxlen)
         self.lock = threading.Lock()
         self.scheduled = False
-        self.handle = scope.bridge.node.create_subscription(
-            get_message(spec["type"]), spec["endpoint"], self._receive, qos(spec, depth))
+        self.subscribe = lambda: scope.bridge.node.create_subscription(
+            get_message(spec["type"]), spec["endpoint"], self._receive, profile)
+        self.handle, self.fresh = self.subscribe(), True  # fresh until its first message
 
     def _receive(self, message):
         with self.lock:
@@ -151,8 +158,12 @@ class Subscription:
             if len(self.buffer) == self.buffer.maxlen:
                 self.dropped += 1
             self.buffer.append(value)
-            self.latest = value
-        self.event.set()
+            self.latest, self.fresh = value, False
+        waiting = [waiter for waiter in self.waiters if not waiter.done()]
+        if waiting and self.buffer:
+            message = self.buffer.popleft()
+            for waiter in waiting:
+                waiter.set_result(message)
 
     def clear(self):
         with self.lock:
@@ -160,16 +171,30 @@ class Subscription:
         self.buffer.clear()
         self.latest = None
 
-    async def next(self, *, timeout_s=None):
-        async with asyncio.timeout(timeout_s):
-            while not self.buffer:
-                if self.closed:
-                    raise RuntimeError("subscription closed")
-                if self.scope.bridge.spin_error:
-                    raise self.scope.bridge.spin_error
-                self.event.clear()
-                await self.event.wait()
+    async def next(self, *, timeout_s=None, retained=False):
+        """The oldest unread message, or the next to come, which every task waiting for it gets. With retained, a
+        topic that keeps its last message is subscribed to again when none is unread: it sends that one."""
+        if self.buffer:
             return self.buffer.popleft()
+        if self.closed:
+            raise RuntimeError("subscription closed")
+        if self.scope.bridge.spin_error:
+            raise self.scope.bridge.spin_error
+        if retained and not self.fresh and self.latest is not None:
+            self.scope.bridge.node.destroy_subscription(self.handle)
+            self.handle, self.fresh = self.subscribe(), True
+        waiter = self.scope.loop.create_future()
+        self.waiters.add(waiter)
+        try:
+            async with asyncio.timeout(timeout_s):
+                return await waiter
+        finally:
+            self.waiters.discard(waiter)
+
+    def fail(self, error):
+        for waiter in self.waiters:
+            if not waiter.done():
+                waiter.set_exception(error)
 
     def close(self):
         with self.lock:
@@ -177,24 +202,28 @@ class Subscription:
                 return
             self.closed = True
         self.clear()
-        self.event.set()
+        self.fail(RuntimeError("subscription closed"))
         self.scope.bridge.node.destroy_subscription(self.handle)
         self.scope.subscriptions.remove(self)
 
 
 class Goal:
     """An action goal, sent as it is made; sending it advances no world time. Awaiting it waits on the world
-    until the goal has ended and gives the action's result, or raises if its device rejected, aborted or cancelled
-    it. Goals of several devices run at once: send them, then await them together. status is sending, executing,
-    then succeeded, canceled, aborted or rejected; feedback is the latest the device sent, and result the
-    action's result, for a Json action the objects they carry."""
+    until the goal has ended and gives its result on success. On abort or cancellation it raises RPCError
+    and keeps the result. A rejected goal or one whose outcome is unknown raises without a result.
+    For a Json action, feedback and result are the decoded objects."""
 
     def __init__(self, scope, reference, spec, goal):
         self.scope, self.reference, self.type = scope, reference, spec["type"]
         self.json = self.type == JSON_ACTION
         self.feedback = self.result = self.handle = None
         self.status = "sending"
-        self.accepted = asyncio.ensure_future(self._send(spec, goal))
+        client = scope.open().bridge.actions.get(reference)
+        if client is None or not client.server_is_ready():
+            raise RPCError(f"{reference} has no action server: its device no longer serves it", code="operation_unavailable", details={"operation": reference})
+        scope._enroll(reference)
+        answer = self._send(client, goal)
+        self.accepted = asyncio.ensure_future(self._accept(answer, spec.get("timeout_s", 10)))
         self.task = asyncio.ensure_future(self._finish())
         for task in (self.accepted, self.task):  # a failure nobody awaits is the goal's status, not a warning
             task.add_done_callback(lambda done: done.cancelled() or done.exception())
@@ -205,26 +234,51 @@ class Goal:
         return RPCError(f"{self.reference} {text}" + (f": {reason}" if reason else ""), code=f"goal_{self.status}", details={
             "operation": self.reference, "type": self.type, **({} if self.result is None else {"result": plain(self.result)})})
 
-    async def _send(self, spec, goal):
-        scope, timeout_s = self.scope, spec.get("timeout_s", 10)
-        with scope.world.hold():
-            await scope._enroll(self.reference)
-            async with asyncio.timeout(timeout_s):
-                client = await scope._action(self.reference, spec)
-                self.handle = await scope._future(client.send_goal_async(goal, feedback_callback=self._feedback), timeout_s)
+    def _send(self, client, goal):
+        # The ROS client outlives the program. Even for a rejected goal, rclpy releases
+        # the feedback callback on the result reply. Request it independently of the loop.
+        owner, answer = weakref.ref(self), Future()
+
+        def feedback(message):
+            if (current := owner()) is not None:
+                current.feedback = json.loads(message.feedback.feedback) if current.json else message.feedback
+
+        def received(done):
+            try:
+                handle = done.result()
+                result = handle.get_result_async()
+            except Exception as error:
+                answer.set_exception(error)
+            else:
+                answer.set_result((handle, result))
+
+        client.send_goal_async(goal, feedback_callback=feedback).add_done_callback(received)
+        return answer
+
+    async def _accept(self, answer, timeout_s):
+        with self.scope.world.hold():
+            self.handle, result = await self.scope._future(answer, timeout_s, withdraw=False)
         self.status = "executing" if self.handle.accepted else "rejected"
         if not self.handle.accepted:
             raise self._failure("rejected the goal")
-
-    def _feedback(self, message):
-        self.feedback = json.loads(message.feedback.feedback) if self.json else message.feedback
+        return result
 
     async def _finish(self):
-        await self.accepted
-        # The request for the result stays with its client when the program ends first: the result still comes,
-        # once the goal is stopped, and a client that had withdrawn the request would warn of another server.
-        reply = await self.scope._future(self.handle.get_result_async(), None, withdraw=False)
-        self.status, result = STATUS.get(reply.status, "aborted"), reply.result
+        pending = await self.accepted
+        reply = await self.scope._future(pending, withdraw=False)
+        from action_msgs.msg import GoalStatus
+        match reply.status:
+            case GoalStatus.STATUS_SUCCEEDED:
+                self.status = "succeeded"
+            case GoalStatus.STATUS_CANCELED:
+                self.status = "canceled"
+            case GoalStatus.STATUS_ABORTED:
+                self.status = "aborted"
+            case _:
+                # ROS can return a default result for an expired goal.
+                self.status = "unknown"
+                raise self._failure("has an unknown outcome")
+        result = reply.result
         self.result = json.loads(result.response or "null") if self.json else result
         if self.status != "succeeded":
             raise self._failure(f"was {self.status}", result.message if self.json else getattr(result, "error_string", ""))
@@ -238,7 +292,7 @@ class Goal:
         return await self.task
 
     async def cancel(self):
-        """Ask the device to end the goal; awaiting it then raises as canceled."""
+        """Request cancellation. Await the goal for the device's final outcome."""
         with self.scope.world.hold():
             await asyncio.wait([self.accepted])
             if self.status == "executing" and (await self.scope._future(self.handle.cancel_goal_async(), 10)).goals_canceling:
@@ -282,8 +336,24 @@ class Bridge:
         """Release the clients this bridge made for a device's operations."""
         for clients, destroy in ((self.publishers, self.node.destroy_publisher), (self.clients, self.node.destroy_client),
                                  (self.actions, lambda client: client.destroy())):
-            for reference in [reference for reference in clients if reference.split(".")[0] == device]:
+            for reference in [reference for reference in clients if operation_device(reference) == device]:
                 destroy(clients.pop(reference))
+
+    def action(self, reference, spec):
+        """The bridge's shared client for an action."""
+        from rclpy.action import ActionClient
+        from rosidl_runtime_py.utilities import get_action
+        if reference not in self.actions:
+            self.actions[reference] = ActionClient(self.node, get_action(spec["type"]), spec["endpoint"])
+        return self.actions[reference]
+
+    async def find_actions(self, operations):
+        """Create all clients up front. A server still missing after discovery is reported by its goal."""
+        clients = [self.action(ref, spec) for ref, spec in operations.items() if spec.get("transport") == "action"]
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 10
+        while loop.time() < deadline and not all(client.server_is_ready() for client in clients):
+            await asyncio.sleep(.01)
 
     def _clock(self, message):
         stamp = message.clock.sec * 1_000_000_000 + message.clock.nanosec
@@ -338,10 +408,9 @@ class Scope:
         from kinex.world import World
         # Without a bridge the scope makes its own on first use, and closes it.
         self.given, self.owned, self.cold = bridge, None, (catalog or {}, domain_id)
-        self.enroll = enroll  # reports a device to the host before its first command
+        self.enroll = enroll  # reports a device to the host before its first command, and returns once it has it
         self.subscriptions, self.topics, self.unacknowledged = [], {}, set()
         self.enrolled, self.pending = set(), set()
-        self.enroll_lock = asyncio.Lock()
         self.clock_scheduled = self.opened = self.closed = False
         self.world = World(self)
 
@@ -370,6 +439,12 @@ class Scope:
 
     async def __aenter__(self):
         self.open()
+        if self.owned:
+            try:
+                await self.owned.find_actions(self.catalog)
+            except BaseException:
+                await self.close()
+                raise
         self.token = _active.set(self)
         return self
 
@@ -402,7 +477,7 @@ class Scope:
         if self.closed:
             return
         for stream in self.subscriptions:
-            stream.event.set()
+            stream.fail(error)
         for future in tuple(self.pending):
             if not future.done():
                 future.set_exception(error)
@@ -434,17 +509,15 @@ class Scope:
         self.subscriptions.append(stream)
         return stream
 
-    async def _enroll(self, reference):
+    def _enroll(self, reference):
         """Report a commanded device so the host stops it if this program fails."""
-        device = reference.split(".", 1)[0]
-        async with self.enroll_lock:
-            if device in self.enrolled:
-                return
+        device = operation_device(reference)
+        if device not in self.enrolled:
             if self.enroll:
-                await self.enroll(device)
+                self.enroll(device)
             self.enrolled.add(device)
 
-    async def _future(self, ros_future, timeout_s, withdraw=True):
+    async def _future(self, ros_future, timeout_s=None, withdraw=True):
         """Await a ROS future in the program's loop. Abandoned, its request is withdrawn, unless a reply may still
         come that nothing else would take."""
         future = self.open().loop.create_future()
@@ -485,21 +558,10 @@ class Scope:
         timeout_s = spec.get("timeout_s", 10) if timeout_s is None else timeout_s
         async with asyncio.timeout(timeout_s):
             await self._discovered(client)
-            result = await self._future(client.call_async(message_value(client.srv_type.Request, fields)), timeout_s)
+            result = await self._future(client.call_async(message_value(client.srv_type.Request, fields)))
         if hasattr(result, "success") and not result.success:
             raise OperationError(reference, spec["type"], result)
         return result
-
-    async def _action(self, reference, spec):
-        """The action's client, once its server is discovered."""
-        from rclpy.action import ActionClient
-        from rosidl_runtime_py.utilities import get_action
-        actions = self.bridge.actions
-        if reference not in actions:
-            actions[reference] = ActionClient(self.bridge.node, get_action(spec["type"]), spec["endpoint"])
-        while not actions[reference].server_is_ready():
-            await asyncio.sleep(.01)  # Transport discovery, never world scheduling.
-        return actions[reference]
 
     def act(self, reference, goal=None, **fields):
         """Send an action its goal, a message or field mapping, or its fields by name: the Goal, already sent.
@@ -514,12 +576,13 @@ class Scope:
 
     async def request(self, reference, *, timeout_s=None, **fields):
         """Call a service with its request's fields; the response, or for a Json operation its decoded object."""
+        from kinex.common.plain import plain
         spec = self.operation(reference, "service", "input")
         with self.world.hold():
-            await self._enroll(reference)
+            self._enroll(reference)
             if spec["type"] != JSON:
                 return await self._request(reference, spec, fields, timeout_s)
-            result = await self._request(reference, spec, {"request": json.dumps(fields, allow_nan=False)}, timeout_s)
+            result = await self._request(reference, spec, {"request": json.dumps(plain(fields), allow_nan=False)}, timeout_s)
             return json.loads(result.response)
 
     async def publish(self, reference, message):
@@ -527,11 +590,11 @@ class Scope:
         spec = self.operation(reference, "topic", "input")
         value = message_value(get_message(spec["type"]), message)
         with self.world.hold():
-            await self._enroll(reference)
+            self._enroll(reference)
             publisher = self.bridge.publishers.get(reference)
             if publisher is None:
                 publisher = self.bridge.publishers[reference] = self.bridge.node.create_publisher(type(value), spec["endpoint"], qos(spec))
-            stop = reference.split(".", 1)[0] + ".stop"
+            stop = operation_device(reference) + ".stop"
             async with asyncio.timeout(spec.get("timeout_s", 10)):
                 # Nodes serve stop after their command subscriptions: once it is discovered,
                 # the command reaches the device itself, not only another subscriber.
@@ -569,7 +632,7 @@ class Scope:
             raise ExceptionGroup("device stop failed", failures)
 
     async def close(self, error=None):
-        """Release the scope: success flushes commands, failure stops every commanded device."""
+        """Release the scope: success flushes topic commands, failure stops every commanded device."""
         if self.closed or self.given is None:
             return
         # exec closes its scope after the program's own loop has ended.

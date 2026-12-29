@@ -71,12 +71,12 @@ readiness; normal calls never restart failed nodes.
 
 Unload before changing definitions. Core fingerprints runtime fields, profile
 facts, node entrypoint source and the URDF; changed definitions require explicit
-reload. The `core.devices` context section lists every device, its operations,
-their descriptions and, but for free-form Json operations, their ROS interfaces.
-In a program, `device(name).describe()` gives the same for one device, loaded or
-not, `device(name).profile` its whole profile, and a loaded device's operation
-handle, such as `device("arm").topic("joint_state")`, has `describe()` for its
-own description and interface. Interfaces come from installed definitions without
+reload. The `core.devices` context section lists devices, operation descriptions
+and typed ROS interfaces. It omits the world's standard `now`, `wait` and `stop`
+services. In a program, `device(name).describe()` includes all declared operations
+even before loading. `device(name).profile` gives the full profile. A loaded device's
+operation handle, such as `device("arm").topic("joint_state")`, has `describe()`
+for its own description and interface. Interfaces come from installed definitions without
 ROS init; none of these load a device or advance time. Devices are not exported as
 per-operation model tools. The host TypeScript API retains `runtime.devices.operations()`.
 
@@ -116,7 +116,8 @@ ROS is the communication layer; a program's control flow runs on asyncio. Kinex 
 Python runtime for each ROS domain of a workspace, started on first use and kept between
 programs. It holds what is slow to make: the interpreter with its imported libraries, the
 ROS node whose discovery of the graph is complete, the clients and publishers of the
-loaded devices' operations, the world's clock, and the tf2 history. The host
+loaded devices' operations, with their action servers discovered as a device loads, the
+world's clock, and the tf2 history. The host
 tells it when a device's nodes come up or go away, so its catalog is always the loaded
 devices.
 
@@ -191,21 +192,33 @@ A `custom_interfaces/srv/Json` operation encodes keyword arguments as one JSON o
 returns the decoded response object; owned nodes serve it with
 `kinex.node.json_service(node, operation, handler)`.
 
-Calling an action sends its goal, a message or field mapping or its fields by name, and
-returns the `Goal` at once; sending advances no world time. Awaiting the goal waits on
-the world until it has ended and gives its result; one the device rejects, aborts or
-cancels raises `RPCError`, with the result in its details. `goal.status` is `sending`,
-`executing`, then `succeeded`, `canceled`, `aborted` or `rejected`; `goal.feedback` is the
-latest the device sent and `goal.result` the action's result once it has ended. A
-`custom_interfaces/action/Json` action is the free-form one, as the Json service is: its
-goal's fields travel as one JSON object, poses and arrays converted as `finish` converts
-them, and its feedback and result are the decoded objects. Goals of several devices run
-at once:
+Calling an action sends its goal, a message or field mapping or its fields by name, before
+the call returns the `Goal`, or raises if the action has no server; sending advances no
+world time. `goal.status` starts at `sending` and becomes `executing` on acceptance.
+`goal.feedback` holds the latest sample. Awaiting the goal waits on the world.
+Kinex uses the ROS goal status for every action.
+
+| `goal.status` | `await goal` | `goal.result` |
+| --- | --- | --- |
+| `succeeded` | Returns the result | Device result |
+| `aborted` | Raises `RPCError` with code `goal_aborted` | Device result |
+| `canceled` | Raises `RPCError` with code `goal_canceled` | Device result |
+| `rejected` | Raises `RPCError` with code `goal_rejected` | `None` |
+| `unknown` | Raises `RPCError` with code `goal_unknown` | `None` |
+
+On abort or cancellation the error also carries the result in its details. If ROS
+no longer knows the outcome, check the device before deciding whether to repeat the command.
+
+For `custom_interfaces/action/Json`, Kinex sends the goal fields as one JSON object,
+converting poses and arrays as `finish` does. Feedback and results are the decoded
+objects. The operation description defines their fields and what counts as completion.
+For example, a gripper may finish closing on empty space. Check its measurements
+before lifting. Goals of several devices can run at once.
 
 ```python
 left = device("left_arm").action("move")(pose=left_pose, profile="precision")
 right = device("right_arm").action("move")(pose=right_pose)
-await asyncio.gather(left, right)  # until both have ended
+await asyncio.gather(left, right)  # raises on the first failure
 print(left.status, left.result["position_error_m"])
 ```
 
@@ -281,14 +294,20 @@ simulator may have one.
 
 Waits combine as asyncio's awaitables do. `asyncio.gather(left_goal, right_goal)`
 waits for both arms; tasks that each await their own goals in turn run two sequences
-side by side; `asyncio.wait(..., return_when=FIRST_COMPLETED)` over a goal and
-`world.wait(2)` takes whichever is first, after which the program cancels the wait
-that lost, or the world would run on for it. asyncio's own timeouts and `asyncio.sleep`
-count wall time, which a stepped world does not follow: wait on the world.
+side by side. asyncio's own timeouts and `asyncio.sleep` count wall time, which a stepped
+world does not follow: wait on the world. `asyncio.wait` takes whichever is first of
+several tasks; cancel the one that lost, or the world would run on for it:
 
-`async for now in world.rate(hz)` ticks on absolute deadlines, made of the same
-waits; a tick whose time has passed is skipped. Loops at different rates are ordinary
-tasks:
+```python
+moved, late = asyncio.ensure_future(goal), asyncio.ensure_future(world.wait(2))
+await asyncio.wait({moved, late}, return_when=asyncio.FIRST_COMPLETED)
+```
+
+`async for now in world.rate(hz)` ticks immediately, then on absolute deadlines.
+A late tick runs once at the time reached. The next deadline is the first one
+strictly after that time on the original schedule. For example, if a 10 Hz loop
+starts at 0 and its second tick arrives at 0.25 s, the next is due at 0.3 s.
+Loops at different rates are ordinary tasks:
 
 ```python
 async def control(arm, hz, policy):
@@ -315,8 +334,15 @@ that executes goals ends the wait on the step one ends at, and names it. The rep
 checkpoint, at which the tasks it concerns resume, and the next request follows only
 once they are waiting again. So several tasks share one world and none advances it on
 its own. The world also rests while a command, a request or a goal is on its way to its
-device, and while a tick's body runs; before each request the driver waits until the
-commands sent so far are acknowledged. A message or a reply never advances time.
+device, and while a tick's body runs. If the task running the body directly awaits
+world time or a goal, it lets the world advance during that wait. When it resumes,
+the world rests again until the next such wait, the next tick or loop exit.
+Before each request the driver waits until the commands sent so far are
+acknowledged. A message or a reply never advances time.
+At the `wait` operation's wall-time limit (`timeout_s`), the driver stops the wait.
+It resumes from the time reached if the world advanced, or raises `TimeoutError`
+if it stalled. Only a reply with `success=false` and `message="cancelled"` confirms
+a cancellation. Other failures propagate even if the driver just sent a stop.
 
 `wait` is `custom_interfaces/srv/Wait`: `seconds` of world time, and a reply with
 `time_s` and `ended`, the ids of the goals that have ended since the world's previous
@@ -334,10 +360,10 @@ world never advances the rest, and every task waiting on the world raises
 the wait reach the same tasks. The budget can include initialization, so it is not
 world time; Kinex reports it as supplied and never enforces it.
 
-The model sees these operations in the world's profile and calls them in programs,
-such as `await world.wait(1.0)`. A world also
-publishes its time on the domain's `/clock`, the ROS clock that device nodes, tf2
-history and recording follow; it is not an operation. A world has no reset: an
+The `exec` tool describes the Python API, including `await world.wait(1.0)`.
+A world also publishes its time on the domain's `/clock`, the ROS clock that
+device nodes, tf2 history and recording follow. The clock is outside the
+operation catalog. A world has no reset: an
 episode starts with its world, and a clock that starts again, as a new simulator
 run's does, invalidates what was observed before it.
 
@@ -371,16 +397,18 @@ is opt-in. This API is not a sandbox for arbitrary Python.
 
 Before its first command to a device, a publish, a service request or a goal, a
 program reports the device to the host. Successful completion leaves motion
-running; before its scope is released, it waits for reliable subscribers to acknowledge
-its commands, and an unacknowledged command fails it. Failure, cancellation or
-timeout stops every device the program commanded, from its scope and again from the
-host once the program has ended; a wait abandoned inside a scope stops its world.
+running. Before releasing the scope, Kinex waits for reliable subscribers to acknowledge
+its topic commands. A missing acknowledgement fails the program. `finish` returns
+without waiting for goals. Await a goal first to know how it ended.
+Failure, cancellation or timeout stops every device the program commanded, from
+its scope and again from the host once the program has ended. A wait abandoned
+inside a scope stops its world.
 Releasing a scope ends the program's subscriptions and the processes it left running,
 and leaves the runtime's clients as they were. A program that does not end within a
-second of its cancellation is ended with its runtime, and the host stops its devices. Any host stop of a device, through `device_stop`, `/stop`,
-a device call's `stop` action or the runtime API, also cancels running
-invocations that commanded it. Uncertain commands are not retried. Unload releases
-owned nodes and stops according to the declared device contract, without
+second of its cancellation is ended with its runtime, and the host stops its devices.
+Any host stop of a device, through `device_stop`, `/stop` or the runtime API, also
+cancels running invocations that commanded it. Uncertain commands are not retried.
+Unload releases owned nodes and stops according to the declared device contract, without
 terminating borrowed services. Disposal unloads the device hosts one at a time,
 so none deletes its ROS participant while another's departure is still being
 announced in it.
@@ -427,8 +455,11 @@ cannot move there without the agent deciding to. `free_axis` leaves rotation abo
 gripper's approach axis, and `position_only` ignores rotation.
 `lib.motion.cartesian(model, start, poses, period_s)` plans straight tool paths for
 approaching, retracting and lifting: local IK solves each waypoint from the previous one,
-a jump between waypoints raises `IKError` with reason `discontinuity`, and the plan is
-timed by the same limits as `lib.motion.trajectory`.
+a jump between waypoints raises `IKError` with reason `discontinuity`, and each straight
+segment is timed from rest to rest by the same limits as `lib.motion.trajectory`.
+The planner interpolates the IK solutions with a shape-preserving cubic, then checks
+the sampled joint speeds and accelerations. It adds ticks to a segment until it fits.
+The tool stops at each supplied pose, so give the corners of the path.
 
 The runtime of each ROS domain keeps the domain's tf2 history. Use
 `await lib.frames.lookup_transform(target, source, stamp=None, timeout_s=5)`,
@@ -475,11 +506,11 @@ to a model device. Pass an image to `finish(file=...)` to attach it for the mode
 
 ## Native validation
 
-`custom_interfaces` defines only the `Json`, `Now` and `Wait`
-services; commands and observations use standard ROS messages, and actions standard
+`custom_interfaces` defines only the `Json`, `Now` and `Wait` services and the `Json`
+action; commands and observations use standard ROS messages, and other actions standard
 ROS actions such as those of `control_msgs`, which Kinex Python installs. The ROS
 providers build it from `packages/core/assets/ros`; build that directory in any
-other ROS environment that calls these services.
+other ROS environment that uses them.
 [kinex-sim](https://github.com/stacx-lab/kinex-sim) serves `Wait` and `Json`
 from its own byte-identical copy of the package, so neither project needs the
 other's checkout to build.
