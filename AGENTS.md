@@ -28,6 +28,19 @@ Design history and progress belong in git.
 - Core is the shared package boundary. Plugins consume explicit packed snapshots;
   changing core here does not update their snapshot automatically.
 
+## Experimental planning and memory
+
+When working on this fork's research devices, follow the parent AgenticRobotics
+workspace decisions when available. See [the device contracts](experimental/devices/README.md).
+Extend the seven device interfaces through Kinex's existing host and service APIs.
+Explain a concrete gap before changing Core. Keep simulation onboarding in kinex-sim.
+
+The agent owns the subgoal sequence. Devices own state, physical queries, planning,
+execution feedback and evidence. Keep guidance in workspace skills and reusable
+functions in the workspace library. Retire superseded owners when migrating callers.
+Keep scene measurements separate from learned priors. Distinguish device tests,
+simulation and measured hardware results.
+
 ## Invariants
 
 - Preserve workspace discovery precedence and lazy `.kinex/python`; do not
